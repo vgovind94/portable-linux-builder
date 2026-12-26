@@ -67,12 +67,35 @@ function Save-ResumeState($disk, [string]$isoPath) {
   $state = [ordered]@{
     FriendlyName = $disk.FriendlyName
     SerialNumber = $disk.SerialNumber
+    DiskId       = $disk.UniqueId
     Size         = [int64]$disk.Size
+    DiskFormat   = Get-DiskFormatSummary -disk $disk
     IsoPath      = $isoPath
     Confirmed    = $true
   }
   $state | ConvertTo-Json | Set-Content -Path $ResumeFile -Encoding UTF8
   Set-ItemProperty -Path $RunOnceKey -Name $RunOnceVal -Value "`"$Launcher`""
+}
+
+function Get-DiskFormatSummary($disk) {
+  $parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
+  if ($parts.Count -eq 0) {
+    return "$($disk.PartitionStyle) / no partitions"
+  }
+
+  $formats = @()
+  foreach ($part in $parts) {
+    $volume = Get-Volume -Partition $part -ErrorAction SilentlyContinue
+    $fileSystem = if ($volume -and $volume.FileSystem) { $volume.FileSystem } else { 'unformatted/unknown' }
+    $label = if ($volume -and $volume.FileSystemLabel) { " ($($volume.FileSystemLabel))" } else { '' }
+    $formats += "$fileSystem$label"
+  }
+
+  $uniqueFormats = @($formats | Sort-Object -Unique)
+  if ($uniqueFormats.Count -eq 0) {
+    return "$($disk.PartitionStyle) / no readable partitions"
+  }
+  return "$($disk.PartitionStyle): $($uniqueFormats -join ', ')"
 }
 
 function Build-PortfixIso([string]$sourceScript, [string]$outIso) {
@@ -150,15 +173,22 @@ if (Test-Path $ResumeFile) {
       -not $_.IsBoot -and -not $_.IsSystem -and
       $_.FriendlyName -eq $saved.FriendlyName -and
       [int64]$_.Size -eq [int64]$saved.Size -and
-      ((-not $saved.SerialNumber) -or ($_.SerialNumber -eq $saved.SerialNumber))
+      ((-not $saved.SerialNumber) -or ($_.SerialNumber -eq $saved.SerialNumber)) -and
+      ((-not $saved.DiskId) -or ($_.UniqueId -eq $saved.DiskId))
     })
     if ($match.Count -eq 1 -and (Test-Path $saved.IsoPath) -and $saved.Confirmed) {
       $TargetDisk = $match[0]
       $IsoPath    = $saved.IsoPath
+      $TargetFormat = Get-DiskFormatSummary -disk $TargetDisk
+      if ($saved.DiskFormat -and $saved.DiskFormat -ne $TargetFormat) {
+        Clear-ResumeState
+        throw "Target disk format changed during the reboot: expected '$($saved.DiskFormat)', found '$TargetFormat'. Nothing was changed."
+      }
       $resuming   = $true
       Clear-ResumeState
       Write-Ok "Resuming automatically after reboot!"
       Write-Ok "Drive : Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
+      Write-Ok "Format: $(Get-DiskFormatSummary -disk $TargetDisk)"
       Write-Ok "ISO   : $IsoPath"
     } else {
       Clear-ResumeState
@@ -181,13 +211,7 @@ if (-not $resuming) {
   for ($i = 0; $i -lt $candidates.Count; $i++) {
     $d = $candidates[$i]
     $sz = [math]::Round($d.Size / 1GB, 1)
-    $vols = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -or $_.FileSystemLabel })
-    $volInfo = ($vols | ForEach-Object {
-      $lbl = if ($_.FileSystemLabel) { $_.FileSystemLabel } else { 'No Label' }
-      $dl  = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { 'no-letter' }
-      "$dl ($lbl)"
-    }) -join ', '
-    if (-not $volInfo) { $volInfo = $d.PartitionStyle }
+    $volInfo = Get-DiskFormatSummary -disk $d
     Write-Host ("  [{0}] Disk {1} | {2} | {3} | {4} GB | {5}" -f ($i + 1), $d.Number, $d.FriendlyName, $d.BusType, $sz, $volInfo) -ForegroundColor White
   }
 
@@ -233,9 +257,11 @@ if (-not $resuming) {
   # Single irreversible-action safety confirmation
   $TargetSizeGB = [math]::Round($TargetDisk.Size / 1GB, 1)
   $IsoSizeGB    = [math]::Round((Get-Item $IsoPath).Length / 1GB, 2)
+  $TargetFormat = Get-DiskFormatSummary -disk $TargetDisk
   Write-Host ''
   Write-Host '  ===================== ONE-TIME CONFIRMATION ===================' -ForegroundColor Red
   Write-Host "  ERASE DRIVE : Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName) ($TargetSizeGB GB, $($TargetDisk.BusType))" -ForegroundColor White
+  Write-Host "  EXISTING FORMAT: $TargetFormat" -ForegroundColor White
   Write-Host "  INSTALL ISO : $(Split-Path -Leaf $IsoPath) ($IsoSizeGB GB)" -ForegroundColor White
   Write-Host '  ALL DATA ON THE SELECTED DRIVE WILL BE PERMANENTLY DELETED!' -ForegroundColor Red
   Write-Host '  After this, everything runs automatically until the VM opens.' -ForegroundColor Green
@@ -305,15 +331,22 @@ Build-PortfixIso -sourceScript $FixScript -outIso $FixIso
 Write-Ok 'Helper ISO (portfix.iso) created.'
 
 $verifyDisk = Get-Disk -Number $TargetDisk.Number -ErrorAction Stop
-if ($verifyDisk.IsBoot -or $verifyDisk.IsSystem -or $verifyDisk.FriendlyName -ne $TargetDisk.FriendlyName -or [int64]$verifyDisk.Size -ne [int64]$TargetDisk.Size) {
+if ($verifyDisk.IsBoot -or $verifyDisk.IsSystem -or $verifyDisk.FriendlyName -ne $TargetDisk.FriendlyName -or [int64]$verifyDisk.Size -ne [int64]$TargetDisk.Size -or
+    ($TargetDisk.UniqueId -and $verifyDisk.UniqueId -ne $TargetDisk.UniqueId)) {
   throw 'Target disk identity changed unexpectedly! Aborting for safety.'
 }
+$verifyFormat = Get-DiskFormatSummary -disk $verifyDisk
+if ($TargetFormat -and $verifyFormat -ne $TargetFormat) {
+  throw "Target disk format changed unexpectedly: expected '$TargetFormat', found '$verifyFormat'. Aborting for safety."
+}
 
-Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
+Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName)) and converting it to GPT..."
 if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
 if ($verifyDisk.PartitionStyle -ne 'RAW') {
   Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
 }
+Initialize-Disk -Number $verifyDisk.Number -PartitionStyle GPT -Confirm:$false
+Write-Ok "Disk $($verifyDisk.Number) normalized to GPT."
 Set-Disk -Number $verifyDisk.Number -IsOffline $true
 Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
 
